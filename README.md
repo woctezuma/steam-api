@@ -30,6 +30,11 @@ python steam_catalog_utils.py
 ```bash
 python steam_spy.py
 ```
+    Optional arguments allow partial runs, e.g. at most 100 unseen appIDs, or a single app:
+```bash
+python steam_spy.py --limit 100
+python steam_spy.py --app-id 620
+```
 
 -   To aggregate all the data contained in app details, run:
 ```bash

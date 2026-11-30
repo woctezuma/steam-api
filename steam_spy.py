@@ -1,3 +1,4 @@
+import argparse
 import logging
 import pathlib
 import time
@@ -48,11 +49,27 @@ def load_previously_seen_app_ids(include_faulty_app_ids=True):
     return previously_seen_app_ids
 
 
+def select_app_ids(all_app_ids, previously_seen_app_ids, limit=None, specific_app_ids=None):
+    if specific_app_ids:
+        return sorted(set(specific_app_ids), key=int)
+
+    unseen = set(all_app_ids).difference(previously_seen_app_ids)
+
+    unseen = sorted(unseen, key=int)
+
+    if limit is not None:
+        unseen = unseen[:limit]
+
+    return unseen
+
+
 def scrape_steam_data(
     import_my_own_steam_catalog=True,
     try_again_faulty_app_ids=False,
     allow_to_overwrite_existing_app_details=False,
     focus_on_probable_games=False,
+    limit=None,
+    specific_app_ids=None,
 ):
     logging.basicConfig(level=logging.DEBUG)
     logging.getLogger('requests').setLevel(logging.DEBUG)
@@ -64,7 +81,9 @@ def scrape_steam_data(
 
     query_count = 0
 
-    if import_my_own_steam_catalog:
+    if specific_app_ids:
+        steam_catalog = {}
+    elif import_my_own_steam_catalog:
         (steam_catalog, is_success, query_status_code) = load_steam_catalog()
 
         if not is_success:
@@ -92,14 +111,17 @@ def scrape_steam_data(
         include_faulty_app_ids=include_faulty_app_ids,
     )
 
-    unseen_app_ids = set(all_app_ids).difference(previously_seen_app_ids)
-
-    unseen_app_ids = sorted(unseen_app_ids, key=int)
+    app_ids_to_scrape = select_app_ids(
+        all_app_ids,
+        previously_seen_app_ids,
+        limit=limit,
+        specific_app_ids=specific_app_ids,
+    )
 
     success_filename = get_previously_seen_app_ids_of_games()
     error_filename = get_previously_seen_app_ids_of_non_games()
 
-    for appID in unseen_app_ids:
+    for appID in app_ids_to_scrape:
         if query_count >= query_rate_limit:
             log.info(
                 "query count is %d ; limit %d reached. Wait for %d sec",
@@ -152,10 +174,29 @@ def scrape_steam_data(
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Scrape app details through Steam API')
+    parser.add_argument(
+        '--limit',
+        type=int,
+        default=None,
+        help='scrape at most this many unseen appIDs',
+    )
+    parser.add_argument(
+        '--app-id',
+        dest='app_ids',
+        action='append',
+        default=None,
+        metavar='APP_ID',
+        help='scrape only this appID (can be repeated)',
+    )
+    args = parser.parse_args()
+
     print('Scraping data from the web')
     scrape_steam_data(
         import_my_own_steam_catalog=True,
         try_again_faulty_app_ids=False,
         allow_to_overwrite_existing_app_details=False,
         focus_on_probable_games=True,
+        limit=args.limit,
+        specific_app_ids=args.app_ids,
     )

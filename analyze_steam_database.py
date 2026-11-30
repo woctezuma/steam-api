@@ -293,7 +293,7 @@ def plot_mean_and_confidence_interval(
 def get_mean_and_confidence_interval(x_list, is_variable_of_interest_numeric=True):
     # Reference: plot_time_series() in https://github.com/woctezuma/humble-monthly/blob/master/plot_time_series.py
 
-    x_vec = np.array([np.array(xi) for xi in x_list])
+    x_vec = [np.array(xi) for xi in x_list]
 
     mean = np.array([np.mean(xi) for xi in x_vec])
 
