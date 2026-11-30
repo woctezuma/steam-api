@@ -55,6 +55,10 @@ def preprocess_data(steam_database, categories_dict, genres_dict):
 
         game_counter += 1
 
+    nonzero_rows = tag_joint_game_matrix.sum(axis=1) > 0
+    tag_joint_game_matrix = tag_joint_game_matrix[nonzero_rows]
+    tags_list = [tag for tag, keep in zip(tags_list, nonzero_rows) if keep]
+
     return tag_joint_game_matrix, tags_list
 
 
