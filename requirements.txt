@@ -1,8 +1,2 @@
-matplotlib==3.10.8
-numpy==2.4.1
-requests==2.33.0
-scipy==1.16.3
-scikit-learn
-umap-learn==0.5.9.post2
-steampi==0.5.2
-steamspypi==1.1.1
+--constraint constraints.txt
+.[viz]
