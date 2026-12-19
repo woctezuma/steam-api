@@ -1,0 +1,84 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "steam-api"
+version = "0.1.0"
+description = "Download, aggregate, and analyze Steam store data"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "requests==2.33.0",
+]
+
+[project.optional-dependencies]
+viz = [
+    "matplotlib==3.10.8",
+    "numpy==2.4.1",
+    "scipy==1.16.3",
+    "scikit-learn==1.10.0",
+    "umap-learn==0.5.9.post2",
+]
+dev = [
+    "black==26.12.0",
+    "flake8==7.5.0",
+    "mypy==2.5.0",
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+]
+
+[project.scripts]
+steam-catalog = "steam_catalog_utils:cli"
+steam-spy = "steam_spy:main"
+steam-aggregate = "aggregate_steam_spy:cli"
+steam-descriptions = "aggregate_game_text_descriptions:cli"
+steam-analyze = "analyze_steam_database:cli"
+steam-tag-map = "build_tag_map:cli"
+
+[tool.setuptools]
+py-modules = [
+    "aggregate_game_text_descriptions",
+    "aggregate_steam_spy",
+    "analyze_steam_database",
+    "build_tag_map",
+    "steam_catalog_utils",
+    "steam_client",
+    "steam_spy",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: full-data integration tests",
+]
+
+[tool.coverage.run]
+source = [
+    "aggregate_game_text_descriptions",
+    "aggregate_steam_spy",
+    "analyze_steam_database",
+    "build_tag_map",
+    "steam_catalog_utils",
+    "steam_client",
+    "steam_spy",
+]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+
+[tool.black]
+line-length = 127
+target-version = ["py311"]
+
+[tool.mypy]
+files = ["*.py"]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
