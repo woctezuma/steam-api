@@ -1,853 +1,865 @@
-import datetime
-import pathlib
-from math import sqrt
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, cast
 
 import matplotlib.dates as mdates
 import numpy as np
-import steampi.json_utils
-
-# Reference: https://stackoverflow.com/a/3054314
 from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
 from matplotlib.figure import Figure
+from scipy.stats import t as student_t
 
 from aggregate_steam_spy import (
     get_steam_categories_filename,
     get_steam_database_filename,
     get_steam_genres_filename,
 )
+from steam_client import SteamAPIError, SteamClient
+
+RELEASE_DATE_FORMATS = (
+    "%b %d %Y",
+    "%d %b %Y",
+    "%B %d %Y",
+    "%d %B %Y",
+    "%b %Y",
+    "%B %Y",
+)
+RUSSIAN_MONTHS = {
+    "янв.": "Jan",
+    "фев.": "Feb",
+    "мар.": "Mar",
+    "апр.": "Apr",
+    "мая": "May",
+    "июн.": "Jun",
+    "июл.": "Jul",
+    "авг.": "Aug",
+    "сен.": "Sep",
+    "окт.": "Oct",
+    "нояб.": "Nov",
+    "дек.": "Dec",
+    "января": "January",
+    "февраля": "February",
+    "марта": "March",
+    "апреля": "April",
+    "июня": "June",
+    "июля": "July",
+    "августа": "August",
+    "сентября": "September",
+    "октября": "October",
+    "ноября": "November",
+    "декабря": "December",
+}
 
 
-def load_aggregated_database():
-    steam_database = steampi.json_utils.load_json_data(get_steam_database_filename())
-    all_categories = steampi.json_utils.load_json_data(get_steam_categories_filename())
-    all_genres = steampi.json_utils.load_json_data(get_steam_genres_filename())
+@dataclass
+class CalendarReport:
+    released: int = 0
+    parsed: int = 0
+    blank: int = 0
+    unparsed: int = 0
+    blank_app_ids: list[str] = field(default_factory=list)
+    unparsed_app_ids: dict[str, str] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
 
-    return steam_database, all_categories, all_genres
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+    @property
+    def warning_count(self) -> int:
+        return self.blank + self.unparsed
 
 
-def get_description_keywords(steam_database, verbose=False):
-    description_keywords = set()
-    for appID in steam_database:
-        current_keywords = steam_database[appID].keys()
-        description_keywords = description_keywords.union(current_keywords)
+def load_aggregated_database(
+    client: SteamClient | None = None,
+    data_dir: str | Path = Path("data"),
+) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
+    active_client = client or SteamClient(data_dir=Path(data_dir))
+    database = active_client.load_json(get_steam_database_filename(active_client.data_dir))
+    categories = active_client.load_json(get_steam_categories_filename(active_client.data_dir))
+    genres = active_client.load_json(get_steam_genres_filename(active_client.data_dir))
+    if not isinstance(database, Mapping) or not all(isinstance(record, Mapping) for record in database.values()):
+        raise ValueError("Steam database must contain an object of app records")
+    if not isinstance(categories, Mapping) or not all(isinstance(value, str) for value in categories.values()):
+        raise ValueError("Categories must be an object of ID-to-description strings")
+    if not isinstance(genres, Mapping) or not all(isinstance(value, str) for value in genres.values()):
+        raise ValueError("Genres must be an object of ID-to-description strings")
+    return (
+        {str(app_id): dict(record) for app_id, record in database.items()},
+        {str(key): value for key, value in categories.items()},
+        {str(key): value for key, value in genres.items()},
+    )
 
-    description_keywords = sorted(description_keywords)
 
+def get_description_keywords(steam_database: Mapping[str, Any], verbose: bool = False) -> list[str]:
+    keywords = sorted({key for record in steam_database.values() for key in record})
     if verbose:
-        print('\nDescription keywords:')
-        print('\n'.join(description_keywords))
+        print("\nDescription keywords:")
+        print("\n".join(keywords))
+    return keywords
 
-    return description_keywords
+
+def normalize_release_date(value: str) -> str:
+    normalized = " ".join(value.replace(",", "").split())
+    for russian, english in RUSSIAN_MONTHS.items():
+        normalized = re.sub(re.escape(russian), english, normalized, flags=re.IGNORECASE)
+    return normalized
 
 
-def build_steam_calendar(steam_database, verbose=False):
-    # Objective: build a calendar of game releases, as a dict: datetime -> list of appIDs
+def parse_release_date(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = normalize_release_date(value)
+    for date_format in RELEASE_DATE_FORMATS:
+        try:
+            return datetime.strptime(normalized, date_format)
+        except ValueError:
+            continue
+    return None
 
-    release_calendar = {}
-    weird_release_dates = set()
-    weird_counter = 0
 
-    for appID in steam_database:
-        release_info = steam_database[appID]['release_date']
-
-        is_released = release_info['is_released']
-        release_date_as_str = release_info['date']
-
+def build_steam_calendar_with_report(
+    steam_database: Mapping[str, Any],
+) -> tuple[dict[datetime, list[str]], list[str], CalendarReport]:
+    release_calendar: dict[datetime, list[str]] = {}
+    weird_release_dates: set[str] = set()
+    report = CalendarReport()
+    for app_id, record in steam_database.items():
+        release_info = record.get("release_date")
+        if not isinstance(release_info, Mapping):
+            report.errors[str(app_id)] = "release_date must be an object"
+            continue
+        is_released = release_info.get("is_released")
+        release_date = release_info.get("date")
+        if not isinstance(is_released, bool) or not isinstance(release_date, str):
+            report.errors[str(app_id)] = "release_date requires boolean is_released and string date"
+            continue
         if not is_released:
             continue
+        report.released += 1
+        if not release_date.strip():
+            report.blank += 1
+            report.blank_app_ids.append(str(app_id))
+            weird_release_dates.add(release_date)
+            continue
+        parsed = parse_release_date(release_date)
+        if parsed is None:
+            report.unparsed += 1
+            report.unparsed_app_ids[str(app_id)] = release_date
+            weird_release_dates.add(normalize_release_date(release_date))
+            continue
+        release_calendar.setdefault(parsed, []).append(str(app_id))
+        report.parsed += 1
+    return release_calendar, sorted(weird_release_dates), report
 
-        release_date_as_str = release_date_as_str.replace(
-            ',',
-            '',
-        )  # "Nov 11, 2017" == "Nov 11 2017"
-        release_date_as_str = release_date_as_str.replace(
-            'сен.',
-            'September',
-        )  # Specifically for appID=689740
 
-        try:
-            # Reference: https://stackoverflow.com/a/6557568/
-            release_date_as_datetime = datetime.datetime.strptime(
-                release_date_as_str,
-                '%b %d %Y',
-            )
-        except ValueError:
-            try:
-                release_date_as_datetime = datetime.datetime.strptime(
-                    release_date_as_str,
-                    '%d %b %Y',
-                )
-            except ValueError:
-                try:
-                    release_date_as_datetime = datetime.datetime.strptime(
-                        release_date_as_str,
-                        '%B %d %Y',
-                    )
-                except ValueError:
-                    try:
-                        release_date_as_datetime = datetime.datetime.strptime(
-                            release_date_as_str,
-                            '%d %B %Y',
-                        )
-                    except ValueError:
-                        try:
-                            release_date_as_datetime = datetime.datetime.strptime(
-                                release_date_as_str,
-                                '%b %Y',
-                            )
-                        except ValueError:
-                            weird_release_dates.add(release_date_as_str)
-                            weird_counter += 1
-                            if verbose:
-                                if weird_counter == 1:
-                                    print(
-                                        '\nGames being sold with weird release dates:',
-                                    )
-                                if steam_database[appID]['price_overview'] is not None:
-                                    if not (steam_database[appID]['is_free']):
-                                        sentence = (
-                                            'appID={0:6}\t'
-                                            + steam_database[appID]['name']
-                                        )
-                                        print(sentence.format(appID))
-                            continue
-
-        try:
-            release_calendar[release_date_as_datetime].append(appID)
-        except KeyError:
-            release_calendar[release_date_as_datetime] = [appID]
-
-    weird_release_dates = sorted(weird_release_dates)
-
+def build_steam_calendar(
+    steam_database: Mapping[str, Any],
+    verbose: bool = False,
+) -> tuple[dict[datetime, list[str]], list[str]]:
+    calendar, weird_dates, report = build_steam_calendar_with_report(steam_database)
     if verbose:
-        print('\nWeird release dates:')
-        print('\n'.join(weird_release_dates))
+        print(
+            f"Release dates: {report.parsed} parsed, {report.blank} blank, "
+            f"{report.unparsed} unparsed, {len(report.errors)} invalid."
+        )
+        print("\n".join(weird_dates))
+    return calendar, weird_dates
 
-    return release_calendar, weird_release_dates
 
-
-def get_full_plot_filename(base_plot_filename):
-    output_folder = 'plots/'
-    pathlib.Path(output_folder).mkdir(parents=True, exist_ok=True)
-
-    file_extension = '.png'
-    full_plot_filename = output_folder + base_plot_filename + file_extension
-
-    return full_plot_filename
+def get_full_plot_filename(
+    base_plot_filename: str,
+    output_dir: str | Path = Path("plots"),
+) -> str:
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", base_plot_filename).strip("._")
+    if not safe_name:
+        raise ValueError("Plot filename must contain letters or digits")
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+    return str(output_path / f"{safe_name}.png")
 
 
 def get_x_y_time_series(
-    release_calendar,
-    steam_database=None,
-    description_keyword=None,
-    starting_year=None,
-):
-    x_list = []
-    y_raw_list = []
-
-    all_release_dates = sorted(list(release_calendar.keys()))
-
-    for release_date in all_release_dates:
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: Mapping[str, Any] | None = None,
+    description_keyword: str | None = None,
+    starting_year: int | None = None,
+) -> tuple[list[Any], list[list[str]]]:
+    if description_keyword is not None and steam_database is None:
+        raise ValueError("steam_database is required when description_keyword is set")
+    x_list: list[Any] = []
+    y_raw_list: list[list[str]] = []
+    for release_date in sorted(release_calendar):
         if starting_year is not None and release_date.year < starting_year:
-            # Skip release dates prior to the input starting year
             continue
-
-        app_ids = release_calendar[release_date]
-
+        app_ids = list(release_calendar[release_date])
         if description_keyword is None:
             selected_app_ids = app_ids
         else:
-            selected_app_ids = [
-                app_id
-                for app_id in app_ids
-                if steam_database[app_id][description_keyword] is not None
-            ]
-
-        if len(selected_app_ids) == 0:
-            continue
-
-        x_list.append(release_date)
-        y_raw_list.append(selected_app_ids)
-
+            assert steam_database is not None
+            selected_app_ids = []
+            for app_id in app_ids:
+                try:
+                    value = steam_database[app_id][description_keyword]
+                except KeyError as exc:
+                    raise ValueError(f"Missing {description_keyword} for appID {app_id}") from exc
+                if value is not None:
+                    selected_app_ids.append(app_id)
+        if selected_app_ids:
+            x_list.append(release_date)
+            y_raw_list.append(selected_app_ids)
     return x_list, y_raw_list
 
 
+def plot_mean_and_confidence_interval(
+    ax: Any,
+    mean: Any,
+    lb: Any,
+    ub: Any,
+    x_tick_as_dates: Sequence[Any] | None = None,
+    color_mean: Any = None,
+    color_shading: Any = None,
+) -> None:
+    shading = color_shading or "b"
+    mean_style = color_mean or f"{shading}--"
+    x_ticks = x_tick_as_dates if x_tick_as_dates is not None else range(len(mean))
+    ax.fill_between(x_ticks, ub, lb, color=shading, alpha=0.5)
+    ax.plot(x_ticks, mean, mean_style)
+
+
+def numeric_confidence_interval(values: np.ndarray) -> tuple[float, float, float]:
+    mean = float(np.mean(values))
+    if len(values) == 1:
+        return mean, float("nan"), float("nan")
+    critical = float(student_t.ppf(0.975, len(values) - 1))
+    standard_error = float(np.std(values, ddof=1) / np.sqrt(len(values)))
+    return mean, mean - critical * standard_error, mean + critical * standard_error
+
+
+def wilson_confidence_interval(values: np.ndarray) -> tuple[float, float, float]:
+    if not np.all((values == 0) | (values == 1)):
+        raise ValueError("Proportion samples must contain only zeroes and ones")
+    num_pos = float(np.sum(values))
+    num_neg = float(len(values) - num_pos)
+    z_quantile = 1.95996398454
+    z_squared = z_quantile**2
+    denominator = num_pos + num_neg + z_squared
+    mean = (num_pos + z_squared / 2) / denominator
+    inside_sqrt = num_pos * num_neg / (num_pos + num_neg) + z_squared / 4
+    delta = z_quantile * float(np.sqrt(inside_sqrt)) / denominator
+    return mean, mean - delta, mean + delta
+
+
+def get_mean_and_confidence_interval(
+    x_list: Sequence[Sequence[float]],
+    is_variable_of_interest_numeric: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if not x_list:
+        raise ValueError("At least one sample group is required")
+    intervals: list[tuple[float, float, float]] = []
+    for sample in x_list:
+        values = np.asarray(sample, dtype=float)
+        if values.ndim != 1 or not len(values):
+            raise ValueError("Sample groups must be non-empty one-dimensional sequences")
+        interval = numeric_confidence_interval if is_variable_of_interest_numeric else wilson_confidence_interval
+        intervals.append(interval(values))
+    mean, lb, ub = zip(*intervals)
+    return np.asarray(mean), np.asarray(lb), np.asarray(ub)
+
+
+def proportion_upper_bound(values: Any) -> float:
+    if not len(values):
+        raise ValueError("Cannot scale an empty plot")
+    maximum = float(np.max(values))
+    if not np.isfinite(maximum) or maximum <= 0:
+        return 1.0
+    return min(1.0, maximum * 1.1)
+
+
 def plot_x_y_time_series(
-    x_list,
-    y_list,
-    chosen_title=None,
-    chosen_ylabel=None,
-    base_plot_filename=None,
-    month_formatting=False,
-    is_variable_of_interest_numeric=True,
-    max_ordinate=None,
-    confidence_interval_data=None,
-):
+    x_list: Sequence[Any],
+    y_list: Sequence[float],
+    chosen_title: str | None = None,
+    chosen_ylabel: str | None = None,
+    base_plot_filename: str | None = None,
+    month_formatting: bool = False,
+    is_variable_of_interest_numeric: bool = True,
+    max_ordinate: float | None = None,
+    confidence_interval_data: Mapping[str, Any] | None = None,
+    *,
+    output_dir: str | Path = Path("plots"),
+) -> None:
+    if not x_list or len(x_list) != len(y_list):
+        raise ValueError("Plot data must be non-empty and have matching lengths")
     fig = Figure(dpi=300)
     FigureCanvas(fig)
-    ax = fig.add_subplot(111)
-
-    if confidence_interval_data is None or len(confidence_interval_data) == 0:
-        ax.plot(x_list, y_list)
-    else:
-        plot_mean_and_confidence_interval(
-            ax,
-            confidence_interval_data['mean'],
-            confidence_interval_data['lb'],
-            confidence_interval_data['ub'],
-            x_list,
-        )
-    if chosen_title is not None:
-        ax.set_title(chosen_title)
-    ax.set_xlabel('Date')
-    if chosen_ylabel is not None:
-        ax.set_ylabel(chosen_ylabel)
-
-    if month_formatting:
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%b\n%Y'))
-
-    ax.grid()
-
-    if not is_variable_of_interest_numeric:
-        if max_ordinate is None:
-            if confidence_interval_data is None or len(confidence_interval_data) == 0:
-                vec_reference = y_list
-            else:
-                vec_reference = confidence_interval_data['ub']
-            max_ordinate = np.min([1.0, np.max(vec_reference) * 1.1])
-        ax.set_ylim(0, max_ordinate)
-
-    if base_plot_filename is not None:
-        fig.savefig(get_full_plot_filename(base_plot_filename), bbox_inches='tight')
-
-    return
+    try:
+        ax = fig.add_subplot(111)
+        if confidence_interval_data:
+            plot_mean_and_confidence_interval(
+                ax,
+                confidence_interval_data["mean"],
+                confidence_interval_data["lb"],
+                confidence_interval_data["ub"],
+                x_list,
+            )
+        else:
+            ax.plot(x_list, y_list)
+        if chosen_title is not None:
+            ax.set_title(chosen_title)
+        ax.set_xlabel("Date")
+        if chosen_ylabel is not None:
+            ax.set_ylabel(chosen_ylabel)
+        if month_formatting:
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%b\n%Y"))
+        ax.grid()
+        if not is_variable_of_interest_numeric:
+            if max_ordinate is None:
+                reference = confidence_interval_data["ub"] if confidence_interval_data else y_list
+                max_ordinate = proportion_upper_bound(reference)
+            ax.set_ylim(0, max_ordinate)
+        if base_plot_filename is not None:
+            fig.savefig(get_full_plot_filename(base_plot_filename, output_dir), bbox_inches="tight")
+    finally:
+        fig.clear()
 
 
-def simplify_calendar(release_calendar):
-    # Objective: merge daily dates into monthly dates
-
-    merged_calendar = {}
-    for release_date in release_calendar:
-        merged_release_date = datetime.date(release_date.year, release_date.month, 1)
-        try:
-            merged_calendar[merged_release_date].extend(release_calendar[release_date])
-        except KeyError:
-            merged_calendar[merged_release_date] = release_calendar[release_date]
-
+def simplify_calendar(
+    release_calendar: Mapping[Any, Sequence[str]],
+) -> dict[date, list[str]]:
+    merged_calendar: dict[date, list[str]] = {}
+    for release_date, app_ids in release_calendar.items():
+        merged_date = date(release_date.year, release_date.month, 1)
+        merged_calendar.setdefault(merged_date, []).extend(app_ids)
     return merged_calendar
 
 
-def remove_current_date(release_calendar):
-    # Objective: remove partial data just before plotting time-series
-
-    now = datetime.datetime.now()
-
-    this_day = datetime.date(now.year, now.month, now.day)
-
-    this_month = datetime.date(this_day.year, this_day.month, 1)
-
-    # Start by copying the dictionary
-    # Reference: https://stackoverflow.com/a/5844692
+def remove_current_date(
+    release_calendar: Mapping[Any, Sequence[str]],
+    now: datetime | None = None,
+) -> dict[Any, Sequence[str]]:
+    current_date = (now or datetime.now(timezone.utc)).date()
     filtered_calendar = dict(release_calendar)
-    try:
-        del filtered_calendar[this_day]
-    except KeyError:
-        try:
-            del filtered_calendar[this_month]
-        except KeyError:
-            print('No recent date could be removed from the calendar.')
-
+    if current_date in filtered_calendar:
+        del filtered_calendar[current_date]
+    else:
+        filtered_calendar.pop(current_date.replace(day=1), None)
     return filtered_calendar
 
 
-def plot_mean_and_confidence_interval(
-    ax,
-    mean,
-    lb,
-    ub,
-    x_tick_as_dates=None,
-    color_mean=None,
-    color_shading=None,
-):
-    # Reference: plot_mean_and_CI() in https://github.com/woctezuma/humble-monthly/blob/master/plot_time_series.py
-    # Reference: https://studywolf.wordpress.com/2017/11/21/matplotlib-legends-for-mean-and-confidence-interval-plots/
-
-    if color_shading is None:
-        color_shading = 'b'
-
-    if color_mean is None:
-        dotted_color = color_shading + '--'
-        color_mean = dotted_color
-
-    if x_tick_as_dates is None:
-        x_tick_as_dates = range(mean.shape[0])
-
-    # plot the shaded range of the confidence intervals
-    ax.fill_between(x_tick_as_dates, ub, lb, color=color_shading, alpha=0.5)
-    # plot the mean on top
-    ax.plot(x_tick_as_dates, mean, color_mean)
-
-    return
+def generic_converter(value: bool | str | int | float) -> int:
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in {"true", "yes"}:
+            return 1
+        if normalized in {"false", "no", ""}:
+            return 0
+        try:
+            return int(float(normalized) > 0)
+        except ValueError as exc:
+            raise ValueError(f"Cannot convert {value!r} to a boolean") from exc
+    if isinstance(value, (bool, int, float)):
+        return int(value > 0)
+    raise ValueError(f"Cannot convert {value!r} to a boolean")
 
 
-def get_mean_and_confidence_interval(x_list, is_variable_of_interest_numeric=True):
-    # Reference: plot_time_series() in https://github.com/woctezuma/humble-monthly/blob/master/plot_time_series.py
+def build_feature_list(
+    y_raw: Sequence[Sequence[str]],
+    steam_database: Mapping[str, Any] | None,
+    description_keyword: str | None,
+    is_numeric: bool,
+) -> list[Sequence[Any]]:
+    if description_keyword is None:
+        return [list(app_ids) for app_ids in y_raw]
+    if steam_database is None:
+        raise ValueError("steam_database is required for feature plots")
+    converter = (lambda value: int(value)) if is_numeric else generic_converter
+    return [[converter(steam_database[app_id][description_keyword]) for app_id in app_ids] for app_ids in y_raw]
 
-    x_vec = [np.array(xi) for xi in x_list]
 
-    mean = np.array([np.mean(xi) for xi in x_vec])
-
-    # 0.95-Quantile of the normal distribution
-    # Reference: https://en.wikipedia.org/wiki/Normal_distribution
-    z_quantile = 1.95996398454
-
+def statistic_function(statistic: str | None) -> Any:
+    functions = {"Median": np.median, "Average": np.mean, "Sum": np.sum}
+    if statistic is None:
+        return len
     try:
-        if is_variable_of_interest_numeric:
-            sig = np.array([np.std(xi) / np.sqrt(len(xi)) for xi in x_vec])
+        return functions[statistic]
+    except KeyError as exc:
+        raise ValueError(f"Unknown statistic: {statistic}") from exc
 
-            confidence_factor = z_quantile
-            ub = mean + confidence_factor * sig
-            lb = mean - confidence_factor * sig
+
+def plot_metadata(
+    statistic: str | None,
+    description_keyword: str | None,
+    legend_keyword: str | None,
+    is_numeric: bool,
+    starting_year: int | None,
+) -> tuple[str, str, str]:
+    if description_keyword is None:
+        title = "Number of games released on Steam each month"
+        ylabel = "Number of game releases"
+        filename = "num_releases"
+    elif description_keyword == "price_overview":
+        assert statistic is not None
+        title = f"{statistic} price of games released on Steam each month"
+        ylabel = f"{statistic} price (in €)"
+        filename = f"{statistic.lower()}_price"
+    else:
+        statistic_legend = f"{statistic} " if is_numeric and statistic in {"Median", "Average"} else ""
+        if legend_keyword is None:
+            prefix = "number of " if is_numeric else "Proportion of games with "
+            legend_keyword = prefix + description_keyword
+        title = f"{statistic_legend}{legend_keyword} among monthly Steam releases"
+        ylabel = f"{statistic_legend}{legend_keyword}"
+        if is_numeric:
+            filename = f"num_{description_keyword}"
+            if statistic:
+                filename = f"{statistic.lower()}_{filename}"
         else:
-            # Reference:
-            # computeWilsonScore() in https://github.com/woctezuma/hidden-gems/blob/master/compute_wilson_score.py
-
-            num_pos = np.array([np.sum(xi) for xi in x_vec])
-            num_neg = np.array([len(xi) - np.sum(xi) for xi in x_vec])
-
-            z2 = pow(z_quantile, 2)
-            den = num_pos + num_neg + z2
-
-            mean = (num_pos + z2 / 2) / den
-
-            inside_sqrt = num_pos * num_neg / (num_pos + num_neg) + z2 / 4
-            temp = np.array([sqrt(i) for i in inside_sqrt])
-            delta = (z_quantile * temp) / den
-            ub = mean + delta
-            lb = mean - delta
-
-    except TypeError:
-        ub = None
-        lb = None
-
-    return mean, lb, ub
+            filename = f"proportion_{description_keyword}"
+    if starting_year is not None:
+        filename = f"{filename}_from_{starting_year}"
+    return title, ylabel, filename
 
 
 def plot_time_series_for_numeric_variable_of_interest(
-    release_calendar,
-    steam_database=None,
-    statistic_str=None,
-    description_keyword=None,
-    legend_keyword=None,
-    starting_year=None,
-    is_variable_of_interest_numeric=True,
-    max_ordinate=None,
-    plot_confidence_interval_if_possible=True,
-):
-    # Get x: dates and y: a set of appIDs of games released for each date in x
-    (x, y_raw) = get_x_y_time_series(
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: Mapping[str, Any] | None = None,
+    statistic_str: str | None = None,
+    description_keyword: str | None = None,
+    legend_keyword: str | None = None,
+    starting_year: int | None = None,
+    is_variable_of_interest_numeric: bool = True,
+    max_ordinate: float | None = None,
+    plot_confidence_interval_if_possible: bool = True,
+    *,
+    output_dir: str | Path = Path("plots"),
+) -> None:
+    if description_keyword is not None and statistic_str is None:
+        raise ValueError("statistic_str is required when description_keyword is set")
+    if description_keyword is None and statistic_str is not None:
+        raise ValueError("statistic_str must be None when counting releases")
+    x_values, y_raw = get_x_y_time_series(
         release_calendar,
         steam_database,
         description_keyword,
         starting_year,
     )
-
-    # Compute the value of interest y from y_raw
-    feature_list = []
-    for app_ids in y_raw:
-        if description_keyword is not None:
-            if is_variable_of_interest_numeric:
-                # noinspection PyPep8
-                g = int
-            else:
-                # noinspection PyPep8
-                g = generic_converter
-            features = [
-                g(steam_database[app_id][description_keyword]) for app_id in app_ids
-            ]
-        else:
-            features = app_ids
-
-        feature_list.append(features)
-
-    confidence_interval_data = {}
-    if (
-        plot_confidence_interval_if_possible
-        and statistic_str is not None
-        and statistic_str == 'Average'
-    ):
-        (mean, lb, ub) = get_mean_and_confidence_interval(
+    feature_list = build_feature_list(
+        y_raw,
+        steam_database,
+        description_keyword,
+        is_variable_of_interest_numeric,
+    )
+    confidence_interval_data: dict[str, np.ndarray] = {}
+    if plot_confidence_interval_if_possible and statistic_str == "Average":
+        mean, lb, ub = get_mean_and_confidence_interval(
             feature_list,
             is_variable_of_interest_numeric,
         )
-        # Thresholding of lower-bound of confidence interval so that it is non-negative
-        lb = np.array([max(i, 0) for i in lb])
-
-        confidence_interval_data['mean'] = mean
-        confidence_interval_data['lb'] = lb
-        confidence_interval_data['ub'] = ub
-
-    if statistic_str == 'Median':
-        # noinspection PyPep8
-        f = np.median
-    elif statistic_str == 'Average':
-        # noinspection PyPep8
-        f = np.mean
-    elif statistic_str == 'Sum':
-        # noinspection PyPep8
-        f = np.sum
-    else:
-        # noinspection PyPep8
-        f = len
-
-    y = []
-    for features in feature_list:
-        value = f(features)
-
-        if description_keyword == 'price_overview':
-            # Convert from cents to euros
-            value = value / 100
-
-        y.append(value)
-
-    if description_keyword == 'price_overview':
-        # Convert from cents to euros
-        for entry in confidence_interval_data:
-            confidence_interval_data[entry] = np.array(
-                [i / 100 for i in confidence_interval_data[entry]],
-            )
-
-    # Plot legend
-    if description_keyword is None:
-        my_title = 'Number of games released on Steam each month'
-        my_ylabel = 'Number of game releases'
-        my_plot_filename = 'num_releases'
-    elif description_keyword == 'price_overview':
-        my_title = statistic_str + ' price of games released on Steam each month'
-        my_ylabel = statistic_str + ' price (in €)'
-        my_plot_filename = statistic_str.lower() + '_price'
-    else:
-        if is_variable_of_interest_numeric and (
-            statistic_str == 'Median' or statistic_str == 'Average'
-        ):
-            statistic_legend = statistic_str + ' '
-        else:
-            statistic_legend = ''
-
-        if legend_keyword is None:
-            if is_variable_of_interest_numeric:
-                legend_keyword = 'number of ' + description_keyword
-            else:
-                sentence_prefixe_for_proportion = 'Proportion of games with '
-                legend_keyword = sentence_prefixe_for_proportion + description_keyword
-
-        my_title = statistic_legend + legend_keyword + ' among monthly Steam releases'
-        my_ylabel = statistic_legend + legend_keyword
-        if is_variable_of_interest_numeric:
-            my_plot_filename = 'num_' + description_keyword
-            if len(statistic_str) > 0:
-                my_plot_filename = statistic_str.lower() + '_' + my_plot_filename
-        else:
-            my_plot_filename = 'proportion_' + description_keyword
-
-    if starting_year is not None:
-        my_plot_filename = my_plot_filename + '_from_' + str(starting_year)
-
-    month_formatting = bool(starting_year is not None)
-
-    # Plot
-    plot_x_y_time_series(
-        x,
-        y,
-        my_title,
-        my_ylabel,
-        my_plot_filename,
-        month_formatting,
-        is_variable_of_interest_numeric,
-        max_ordinate,
-        confidence_interval_data,
-    )
-
-    return
-
-
-def generic_converter(my_boolean):
-    # Objective: output either 0 or 1, with an input which is likely a boolean, but might be a str or an int.
-
-    # Convert boolean to int
-    x = int(my_boolean)
-    # If my_boolean was a str or an int, then x is now an int, which we binarize.
-    x = int(x > 0)
-    return x
-
-
-def plot_time_series_for_boolean_variable_of_interest(
-    release_calendar,
-    steam_database,
-    description_keyword='controller_support',
-    legend_keyword=None,
-    starting_year=None,
-    max_ordinate=1.0,
-):
-    statistic_str = 'Average'
-    is_variable_of_interest_numeric = False
-
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
+        confidence_interval_data = {"mean": mean, "lb": np.maximum(lb, 0), "ub": ub}
+    function = statistic_function(statistic_str)
+    y_values = [function(features) for features in feature_list]
+    if description_keyword == "price_overview":
+        y_values = [value / 100 for value in y_values]
+        confidence_interval_data = {key: np.asarray(values) / 100 for key, values in confidence_interval_data.items()}
+    title, ylabel, filename = plot_metadata(
         statistic_str,
         description_keyword,
         legend_keyword,
+        is_variable_of_interest_numeric,
         starting_year,
+    )
+    plot_x_y_time_series(
+        x_values,
+        y_values,
+        title,
+        ylabel,
+        filename,
+        starting_year is not None,
         is_variable_of_interest_numeric,
         max_ordinate,
+        confidence_interval_data,
+        output_dir=output_dir,
     )
 
-    return
+
+def plot_time_series_for_boolean_variable_of_interest(
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: Mapping[str, Any],
+    description_keyword: str = "controller_support",
+    legend_keyword: str | None = None,
+    starting_year: int | None = None,
+    max_ordinate: float | None = 1.0,
+    *,
+    output_dir: str | Path = Path("plots"),
+) -> None:
+    plot_time_series_for_numeric_variable_of_interest(
+        release_calendar,
+        steam_database,
+        "Average",
+        description_keyword,
+        legend_keyword,
+        starting_year,
+        False,
+        max_ordinate,
+        output_dir=output_dir,
+    )
 
 
-def fill_in_platform_support(steam_database):
-    for app_id in steam_database:
-        steam_database[app_id]['windows_support'] = steam_database[app_id]['platforms'][
-            'windows'
-        ]
-        steam_database[app_id]['mac_support'] = steam_database[app_id]['platforms'][
-            'mac'
-        ]
-        steam_database[app_id]['linux_support'] = steam_database[app_id]['platforms'][
-            'linux'
-        ]
-
+def fill_in_platform_support(steam_database: dict[str, Any]) -> dict[str, Any]:
+    for record in steam_database.values():
+        platforms = record["platforms"]
+        record["windows_support"] = platforms["windows"]
+        record["mac_support"] = platforms["mac"]
+        record["linux_support"] = platforms["linux"]
     return steam_database
 
 
-def fill_in_drm_support(steam_database):
-    for app_id in steam_database:
-        steam_database[app_id]['drm_support'] = bool(
-            steam_database[app_id]['drm_notice'] is not None,
+def fill_in_drm_support(steam_database: dict[str, Any]) -> dict[str, Any]:
+    for record in steam_database.values():
+        notice = record.get("drm_notice")
+        record["drm_support"] = bool(notice.strip()) if isinstance(notice, str) else notice is not None
+    return steam_database
+
+
+def plot_every_time_series_based_on_steam_calendar(
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: Mapping[str, Any],
+    *,
+    output_dir: str | Path = Path("plots"),
+) -> None:
+    plot_time_series_for_numeric_variable_of_interest(release_calendar, output_dir=output_dir)
+    numeric_plots = (
+        ("Median", "price_overview", None),
+        ("Average", "price_overview", None),
+        ("Median", "achievements", None),
+        ("Average", "achievements", None),
+        ("Average", "dlc", None),
+        ("Median", "metacritic", "Metacritic score"),
+        ("Average", "metacritic", "Metacritic score"),
+        ("Median", "recommendations", None),
+        ("Average", "recommendations", None),
+    )
+    for statistic, keyword, legend in numeric_plots:
+        plot_time_series_for_numeric_variable_of_interest(
+            release_calendar,
+            steam_database,
+            statistic,
+            keyword,
+            legend,
+            output_dir=output_dir,
+        )
+    boolean_plots = (
+        ("controller_support", "controller support"),
+        ("demos", "a demo"),
+        ("ext_user_account_notice", "3rd-party account"),
+        ("required_age", "age check"),
+        ("windows_support", "Windows support"),
+        ("mac_support", "Mac support"),
+        ("linux_support", "Linux support"),
+        ("drm_support", "3rd-party DRM"),
+    )
+    for keyword, legend in boolean_plots:
+        plot_time_series_for_boolean_variable_of_interest(
+            release_calendar,
+            steam_database,
+            keyword,
+            f"Proportion of games with {legend}",
+            output_dir=output_dir,
         )
 
+
+def plot_durante_request(
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: Mapping[str, Any],
+    *,
+    output_dir: str | Path = Path("plots"),
+) -> None:
+    plot_time_series_for_boolean_variable_of_interest(
+        release_calendar,
+        steam_database,
+        "drm_support",
+        "Proportion of games with 3rd-party DRM",
+        2016,
+        None,
+        output_dir=output_dir,
+    )
+    plot_time_series_for_numeric_variable_of_interest(
+        release_calendar,
+        steam_database,
+        "Sum",
+        "drm_support",
+        "Number of games with 3rd-party DRM",
+        2016,
+        output_dir=output_dir,
+    )
+
+
+def normalize_tag_id(value: str | int) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid tag ID: {value!r}")
+    try:
+        tag_id = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid tag ID: {value!r}") from exc
+    if tag_id <= 0 or str(value).strip() != str(tag_id):
+        raise ValueError(f"Invalid tag ID: {value!r}")
+    return tag_id
+
+
+def slugify(value: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_")
+    if not slug:
+        raise ValueError("Tag description must contain letters or digits")
+    return slug
+
+
+def get_dict_value_as_keyword(dictionary: Mapping[Any, str], selected_key: str | int) -> str:
+    return slugify(tag_description(dictionary, selected_key))
+
+
+def tag_description(dictionary: Mapping[Any, str], selected_key: str | int) -> str:
+    tag_id = normalize_tag_id(selected_key)
+    for key in (str(selected_key), tag_id):
+        if key in dictionary:
+            return dictionary[key]
+    raise ValueError(f"Unknown tag ID: {selected_key}")
+
+
+def get_tag_keyword(
+    kind: str,
+    dictionary: Mapping[Any, str],
+    selected_key: str | int,
+) -> str:
+    tag_id = normalize_tag_id(selected_key)
+    return f"{kind}_{tag_id}_{slugify(tag_description(dictionary, tag_id))}"
+
+
+def fill_in_tag(
+    steam_database: dict[str, Any],
+    keyword: str,
+    tag_index: str | int,
+    source_field: str,
+) -> dict[str, Any]:
+    selected_id = normalize_tag_id(tag_index)
+    for record in steam_database.values():
+        tag_ids = {normalize_tag_id(value) for value in record.get(source_field, [])}
+        record[keyword] = selected_id in tag_ids
     return steam_database
 
 
-def plot_every_time_series_based_on_steam_calendar(release_calendar, steam_database):
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-    )  # Plot number of releases
+def fill_in_category(
+    steam_database: dict[str, Any],
+    category_keyword: str,
+    category_index: str | int,
+) -> dict[str, Any]:
+    return fill_in_tag(steam_database, category_keyword, category_index, "categories")
 
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Median',
-        'price_overview',
-    )
 
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Average',
-        'price_overview',
-    )
+def fill_in_genre(
+    steam_database: dict[str, Any],
+    genre_keyword: str,
+    genre_index: str | int,
+) -> dict[str, Any]:
+    return fill_in_tag(steam_database, genre_keyword, genre_index, "genres")
 
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Median',
-        'achievements',
-    )
 
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Average',
-        'achievements',
-    )
+def fill_in_categorie(
+    steam_database: dict[str, Any],
+    categorie_keyword: str,
+    categorie_index: str | int,
+) -> dict[str, Any]:
+    return fill_in_category(steam_database, categorie_keyword, categorie_index)
 
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Average',
-        'dlc',
-    )
 
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Median',
-        'metacritic',
-        'Metacritic score',
-    )
-
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Average',
-        'metacritic',
-        'Metacritic score',
-    )
-
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Median',
-        'recommendations',
-    )
-
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Average',
-        'recommendations',
-    )
-
-    sentence_prefixe = 'Proportion of games with '
-
+def plot_time_series_category(
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: dict[str, Any],
+    all_categories: Mapping[Any, str],
+    selected_category_index: str | int,
+    *,
+    output_dir: str | Path = Path("plots"),
+) -> None:
+    keyword = get_tag_keyword("category", all_categories, selected_category_index)
+    fill_in_category(steam_database, keyword, selected_category_index)
+    description = tag_description(all_categories, selected_category_index)
     plot_time_series_for_boolean_variable_of_interest(
         release_calendar,
         steam_database,
-        'controller_support',
-        sentence_prefixe + 'controller support',
+        keyword,
+        f"Proportion of category {description}",
+        2009,
+        None,
+        output_dir=output_dir,
     )
-
-    plot_time_series_for_boolean_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'demos',
-        sentence_prefixe + 'a demo',
-    )
-
-    plot_time_series_for_boolean_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'ext_user_account_notice',
-        sentence_prefixe + '3rd-party account',
-    )
-
-    plot_time_series_for_boolean_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'required_age',
-        sentence_prefixe + 'age check',
-    )
-
-    plot_time_series_for_boolean_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'windows_support',
-        sentence_prefixe + 'Windows support',
-    )
-
-    plot_time_series_for_boolean_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'mac_support',
-        sentence_prefixe + 'Mac support',
-    )
-
-    plot_time_series_for_boolean_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'linux_support',
-        sentence_prefixe + 'Linux support',
-    )
-
-    plot_time_series_for_boolean_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'drm_support',
-        sentence_prefixe + '3rd-party DRM',
-    )
-
-    return
-
-
-def plot_durante_request(release_calendar, steam_database):
-    # Reference: https://www.resetera.com/posts/6862653/
-
-    chosen_starting_year = 2016
-    chosen_max_ordinate = None
-
-    sentence_prefixe = 'Proportion of games with '
-
-    # noinspection PyTypeChecker
-    plot_time_series_for_boolean_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'drm_support',
-        sentence_prefixe + '3rd-party DRM',
-        chosen_starting_year,
-        chosen_max_ordinate,
-    )
-
-    sentence_prefixe = 'Number of games with '
-
-    plot_time_series_for_numeric_variable_of_interest(
-        release_calendar,
-        steam_database,
-        'Sum',
-        'drm_support',
-        sentence_prefixe + '3rd-party DRM',
-        chosen_starting_year,
-    )
-
-    return
-
-
-def get_dict_value_as_keyword(dictionary, selected_key):
-    keyword = dictionary[selected_key]
-    keyword = keyword.replace(' ', '_')
-    keyword = keyword.replace('/', '_')
-
-    return keyword
-
-
-def fill_in_categorie(steam_database, categorie_keyword, categorie_index):
-    for app_id in steam_database:
-        steam_database[app_id][categorie_keyword] = bool(
-            int(categorie_index) in steam_database[app_id]['categories'],
-        )
-
-    return steam_database
-
-
-def fill_in_genre(steam_database, genre_keyword, genre_index):
-    for app_id in steam_database:
-        steam_database[app_id][genre_keyword] = bool(
-            int(genre_index) in steam_database[app_id]['genres'],
-        )
-
-    return steam_database
 
 
 def plot_time_series_categorie(
-    release_calendar,
-    steam_database,
-    all_categories,
-    selected_categorie_index,
-):
-    selected_categorie_keyword = get_dict_value_as_keyword(
-        all_categories,
-        selected_categorie_index,
-    )
-
-    steam_database = fill_in_categorie(
-        steam_database,
-        selected_categorie_keyword,
-        selected_categorie_index,
-    )
-
-    chosen_legend_keyword = (
-        'Proportion of categorie ' + all_categories[selected_categorie_index]
-    )
-    chosen_starting_year = 2009
-    chosen_max_ordinate = None
-
-    # noinspection PyTypeChecker
-    plot_time_series_for_boolean_variable_of_interest(
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: dict[str, Any],
+    all_categories: Mapping[Any, str],
+    selected_categorie_index: str | int,
+    *,
+    output_dir: str | Path = Path("plots"),
+) -> None:
+    plot_time_series_category(
         release_calendar,
         steam_database,
-        selected_categorie_keyword,
-        chosen_legend_keyword,
-        chosen_starting_year,
-        chosen_max_ordinate,
+        all_categories,
+        selected_categorie_index,
+        output_dir=output_dir,
     )
-
-    return
 
 
 def plot_time_series_genre(
-    release_calendar,
-    steam_database,
-    all_genres,
-    selected_genre_index,
-):
-    selected_genre_keyword = get_dict_value_as_keyword(all_genres, selected_genre_index)
-
-    steam_database = fill_in_genre(
-        steam_database,
-        selected_genre_keyword,
-        selected_genre_index,
-    )
-
-    chosen_legend_keyword = 'Proportion of genre ' + all_genres[selected_genre_index]
-    chosen_starting_year = 2009
-    chosen_max_ordinate = None
-
-    # noinspection PyTypeChecker
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: dict[str, Any],
+    all_genres: Mapping[Any, str],
+    selected_genre_index: str | int,
+    *,
+    output_dir: str | Path = Path("plots"),
+) -> None:
+    keyword = get_tag_keyword("genre", all_genres, selected_genre_index)
+    fill_in_genre(steam_database, keyword, selected_genre_index)
+    description = tag_description(all_genres, selected_genre_index)
     plot_time_series_for_boolean_variable_of_interest(
         release_calendar,
         steam_database,
-        selected_genre_keyword,
-        chosen_legend_keyword,
-        chosen_starting_year,
-        chosen_max_ordinate,
+        keyword,
+        f"Proportion of genre {description}",
+        2009,
+        None,
+        output_dir=output_dir,
     )
-
-    return
 
 
 def plot_every_time_series_based_on_categories_and_genres(
-    release_calendar,
-    steam_database,
-    categories_dict,
-    genres_dict,
-):
-    for categorie_key in categories_dict:
-        print(categories_dict[categorie_key])
-        plot_time_series_categorie(
+    release_calendar: Mapping[Any, Sequence[str]],
+    steam_database: dict[str, Any],
+    categories_dict: Mapping[Any, str],
+    genres_dict: Mapping[Any, str],
+    *,
+    output_dir: str | Path = Path("plots"),
+    verbose: bool = False,
+) -> None:
+    for category_key in sorted(categories_dict, key=int):
+        if verbose:
+            print(categories_dict[category_key])
+        plot_time_series_category(
             release_calendar,
             steam_database,
             categories_dict,
-            categorie_key,
+            category_key,
+            output_dir=output_dir,
+        )
+    for genre_key in sorted(genres_dict, key=int):
+        if verbose:
+            print(genres_dict[genre_key])
+        plot_time_series_genre(
+            release_calendar,
+            steam_database,
+            genres_dict,
+            genre_key,
+            output_dir=output_dir,
         )
 
-    for genre_key in genres_dict:
-        print(genres_dict[genre_key])
-        plot_time_series_genre(release_calendar, steam_database, genres_dict, genre_key)
 
-    return
-
-
-def get_steam_database(verbosity=True):
-    steam_database, categories, genres = load_aggregated_database()
-
-    steam_database = fill_in_platform_support(steam_database)
-
-    steam_database = fill_in_drm_support(steam_database)
-
-    _ = get_description_keywords(steam_database, verbose=verbosity)
-
+def get_steam_database(
+    verbosity: bool = True,
+    client: SteamClient | None = None,
+    data_dir: str | Path = Path("data"),
+) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
+    steam_database, categories, genres = load_aggregated_database(client, data_dir)
+    fill_in_platform_support(steam_database)
+    fill_in_drm_support(steam_database)
+    get_description_keywords(steam_database, verbose=verbosity)
     return steam_database, categories, genres
 
 
-def get_steam_calendar(steam_database, verbosity=False):
-    release_calendar, _ = build_steam_calendar(steam_database, verbose=verbosity)
+def get_steam_calendar_with_report(
+    steam_database: Mapping[str, Any],
+    verbosity: bool = False,
+    now: datetime | None = None,
+) -> tuple[dict[date, list[str]], CalendarReport]:
+    release_calendar, _, report = build_steam_calendar_with_report(steam_database)
+    if verbosity:
+        print(
+            f"Release dates: {report.parsed} parsed, {report.blank} blank, "
+            f"{report.unparsed} unparsed, {len(report.errors)} invalid."
+        )
+    simplified = simplify_calendar(release_calendar)
+    filtered = cast(dict[date, list[str]], remove_current_date(simplified, now))
+    return filtered, report
 
-    release_calendar = simplify_calendar(release_calendar)
 
-    release_calendar = remove_current_date(release_calendar)
+def get_steam_calendar(
+    steam_database: Mapping[str, Any],
+    verbosity: bool = False,
+    now: datetime | None = None,
+) -> dict[date, list[str]]:
+    calendar, _ = get_steam_calendar_with_report(steam_database, verbosity, now)
+    return calendar
 
-    return release_calendar
 
-
-def main():
-    steamspy_database, all_categories_dict, all_genres_dict = get_steam_database()
-
-    steam_calendar = get_steam_calendar(steamspy_database)
-
-    plot_every_time_series_based_on_steam_calendar(steam_calendar, steamspy_database)
-
-    plot_durante_request(steam_calendar, steamspy_database)
-
+def main(
+    data_dir: str | Path = Path("data"),
+    output_dir: str | Path = Path("plots"),
+    client: SteamClient | None = None,
+    now: datetime | None = None,
+    verbosity: bool = True,
+) -> bool:
+    active_client = client or SteamClient(data_dir=Path(data_dir))
+    steam_database, categories, genres = get_steam_database(verbosity, active_client)
+    steam_calendar, report = get_steam_calendar_with_report(steam_database, verbosity, now)
+    if not report.ok:
+        for app_id, error in report.errors.items():
+            print(f"Invalid release date for appID {app_id}: {error}", file=sys.stderr)
+        return False
+    if report.warning_count:
+        print(
+            f"Warning: skipped {report.blank} blank and {report.unparsed} unparsed release dates.",
+            file=sys.stderr,
+        )
+    plot_every_time_series_based_on_steam_calendar(
+        steam_calendar,
+        steam_database,
+        output_dir=output_dir,
+    )
+    plot_durante_request(steam_calendar, steam_database, output_dir=output_dir)
     plot_every_time_series_based_on_categories_and_genres(
         steam_calendar,
-        steamspy_database,
-        all_categories_dict,
-        all_genres_dict,
+        steam_database,
+        categories,
+        genres,
+        output_dir=output_dir,
+        verbose=verbosity,
     )
-
     return True
 
 
-if __name__ == '__main__':
-    main()
+def cli(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Plot analyses of the aggregated Steam database")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--output-dir", type=Path, default=Path("plots"))
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        success = main(
+            data_dir=args.data_dir,
+            output_dir=args.output_dir,
+            verbosity=not args.quiet,
+        )
+    except (SteamAPIError, OSError, ValueError) as exc:
+        print(f"Analysis failed: {exc}", file=sys.stderr)
+        return 1
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())
